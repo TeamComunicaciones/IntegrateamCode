@@ -17,7 +17,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException
+from selenium.common.exceptions import TimeoutException, StaleElementReferenceException
 from urllib.parse import urlparse
 
 # Ruta en Krediapp hasta la tabla de precios. El menú se busca por el nombre de
@@ -27,6 +27,7 @@ OPCIONES_MENU_PRECIOS = ('Gestión', 'Gestión de precios')
 RUTA_GESTION_PRECIOS = '/productos/editar'
 RUTA_GESTION_TELEFONO = '/productos/tienda/editar'
 SELECTOR_FILAS_PRECIOS = 'app-product-batch-edit-by-product p-table tbody tr'
+INTENTOS_CLIC_MENU = 5
 
 
 # -------------------------------------------------------
@@ -228,15 +229,27 @@ class Actualizar_precios:
         """Clic en la opción del menú lateral de Krediapp que tiene ese nombre."""
         driver = self.compras.browser
         xpath = f"//app-menu//a[.//span[normalize-space()='{texto}']]"
-        try:
-            opcion = WebDriverWait(driver, timeout).until(EC.presence_of_element_located((By.XPATH, xpath)))
-        except TimeoutException:
-            raise Exception(f"No se encontró la opción '{texto}' en el menú de Krediapp. Revise usuario y clave.")
-        try:
-            opcion.click()
-        except Exception:
-            driver.execute_script("arguments[0].click();", opcion)
-        time.sleep(2)
+        # Krediapp a veces vuelve a dibujar el menú mientras termina de cargar: la
+        # opción encontrada queda "vieja" (stale) y el clic no se da. Entonces se
+        # busca de nuevo y se reintenta; solo se reintenta si el clic NO se dio.
+        for intento in range(1, INTENTOS_CLIC_MENU + 1):
+            try:
+                opcion = WebDriverWait(driver, timeout).until(EC.presence_of_element_located((By.XPATH, xpath)))
+            except TimeoutException:
+                raise Exception(f"No se encontró la opción '{texto}' en el menú de Krediapp. Revise usuario y clave.")
+            try:
+                try:
+                    opcion.click()
+                except StaleElementReferenceException:
+                    raise
+                except Exception:
+                    driver.execute_script("arguments[0].click();", opcion)
+                time.sleep(2)
+                return
+            except StaleElementReferenceException:
+                if intento == INTENTOS_CLIC_MENU:
+                    raise Exception(f"El menú de Krediapp no dejó de recargarse; no se pudo abrir '{texto}'.")
+                time.sleep(1)
 
     def _ir_a_tabla_precios(self):
         """Menú Gestión -> Gestión de precios y, desde ahí, link a la gestión por teléfono."""
