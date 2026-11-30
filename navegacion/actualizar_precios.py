@@ -18,6 +18,15 @@ from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException
+from urllib.parse import urlparse
+
+# Ruta en Krediapp hasta la tabla de precios. El menú se busca por el nombre de
+# cada opción (no por posición: Krediapp agrega/oculta opciones según el usuario).
+# /productos/tienda/editar solo abre por link si la página ya está en /productos/editar.
+OPCIONES_MENU_PRECIOS = ('Gestión', 'Gestión de precios')
+RUTA_GESTION_PRECIOS = '/productos/editar'
+RUTA_GESTION_TELEFONO = '/productos/tienda/editar'
+SELECTOR_FILAS_PRECIOS = 'app-product-batch-edit-by-product p-table tbody tr'
 
 
 # -------------------------------------------------------
@@ -215,6 +224,37 @@ class Actualizar_precios:
             raise RuntimeError(f"No se pudo escribir en {xpath}. Fallback JS={res}")
         return 'ok'
 
+    def _clic_menu(self, texto, timeout=20):
+        """Clic en la opción del menú lateral de Krediapp que tiene ese nombre."""
+        driver = self.compras.browser
+        xpath = f"//app-menu//a[.//span[normalize-space()='{texto}']]"
+        try:
+            opcion = WebDriverWait(driver, timeout).until(EC.presence_of_element_located((By.XPATH, xpath)))
+        except TimeoutException:
+            raise Exception(f"No se encontró la opción '{texto}' en el menú de Krediapp. Revise usuario y clave.")
+        try:
+            opcion.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", opcion)
+        time.sleep(2)
+
+    def _ir_a_tabla_precios(self):
+        """Menú Gestión -> Gestión de precios y, desde ahí, link a la gestión por teléfono."""
+        driver = self.compras.browser
+        for texto in OPCIONES_MENU_PRECIOS:
+            self._clic_menu(texto)
+        try:
+            WebDriverWait(driver, 20).until(lambda d: RUTA_GESTION_PRECIOS in d.current_url)
+        except TimeoutException:
+            raise Exception(f"Krediapp no abrió Gestión de precios (quedó en {driver.current_url}).")
+        url = urlparse(driver.current_url)
+        self.compras.selectPage(f"{url.scheme}://{url.netloc}{RUTA_GESTION_TELEFONO}")
+        try:
+            WebDriverWait(driver, 30).until(
+                lambda d: d.find_elements(By.CSS_SELECTOR, SELECTOR_FILAS_PRECIOS))
+        except TimeoutException:
+            raise Exception(f"No cargó la tabla de precios de Krediapp (quedó en {driver.current_url}).")
+
     def ejecuccionHilo(self):
         hilo_legalizador = threading.Thread(target=self.ejecuccion)
         hilo_legalizador.start()
@@ -247,9 +287,7 @@ class Actualizar_precios:
         self.compras.insert('/html/body/app-root/app-auth/div/div/div/app-login/div/div[2]/div[2]/form/div[1]/div[1]/div/input', self.entry_user.get())
         self.compras.insert('/html/body/app-root/app-auth/div/div/div/app-login/div/div[2]/div[2]/form/div[1]/div[2]/div/input', self.entry_password.get())
         self.compras.click('/html/body/app-root/app-auth/div/div/div/app-login/div/div[2]/div[2]/form/div[3]/button')
-        self.compras.click('/html/body/app-root/app-app/main/div/div/app-sidebar/aside/div[2]/div[2]/p-scrollpanel/div/div[1]/div/app-menu/div/div/ul/li/div[2]/ul/li[5]/a')
-        self.compras.click('/html/body/app-root/app-app/main/div/div/app-sidebar/aside/div[2]/div[2]/p-scrollpanel/div/div[1]/div/app-menu/div/div/ul/li/div[2]/ul/li[5]/div/ul/li[2]/a/span')
-        self.compras.click('/html/body/app-root/app-tpl-logged-in/div[1]/div/div/div/div/app-product-batch-edit/div/div[2]/div[2]/button')
+        self._ir_a_tabla_precios()
 
         time.sleep(5)
         html = self.compras.retornarHtml()
