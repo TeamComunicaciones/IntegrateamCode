@@ -25,6 +25,8 @@ from copy import copy
 
 # Modo eSIM: columna del correo al que se envía el QR (si está vacía se usa CORREO)
 COLUMNA_CORREO_QR = 'CORREO QR'
+# ID de solicitud de la porta (recuadro "Resumen de portabilidad"); la columna se crea sola al guardar
+COLUMNA_ID_SOLICITUD = 'ID SOLICITUD'
 # CaptureData: datos del cliente
 XPATH_TIPO_DOC = '/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[2]/div[1]/div[2]/div[1]/div/span/span[1]/span/span[1]'
 XPATH_CC_CLIENTE = '/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[2]/div[1]/div[2]/div[2]/div/input'
@@ -275,6 +277,7 @@ class Portas:
                         self.start_time = time.time()
                         self.paso = 'CaptureData'
                         self.activar_pulsado = False
+                        self.id_solicitud = None
                         # Si la sesión expira a mitad del flujo, re-login y reintenta sin marcar error.
                         self._run_with_relogin(
                             self.rellenoPrimerFormulario,
@@ -656,6 +659,8 @@ class Portas:
         time.sleep(4)
         if not self.wait_for_loading():
             raise Exception("Timeout esperando carga inicial en captura_datos")
+        # El ID de solicitud está en el recuadro de portabilidad: se lee antes de darle Aceptar
+        self.id_solicitud = esim_poliedro.leer_id_solicitud(self.portas.browser)
         self.portas.click('/html/body/div/strong/strong/div[3]/div[1]/div/button[2]')
         time.sleep(1)
         if not self.wait_for_loading():
@@ -663,6 +668,7 @@ class Portas:
         self.msisdn = self.portas.read('/html/body/div/div[2]/section/div/div[2]/div[2]/main/div/div/div/div/fieldset[3]/div/div/strong')
         print(self.msisdn)
         self.excel.guardar(self.contador,'MSISDN',self.msisdn, destino=self.excel_path)
+        self._guardar_id_solicitud()
         elapsed_time = time.time() - self.start_time
         self.excel.guardar(self.contador,'MENSAJE',str(round(elapsed_time,2)), destino=self.excel_path)
         self._volver_a_captura()
@@ -744,6 +750,7 @@ class Portas:
             self.pagina = 6
             self.msisdn = msisdn
             self.excel.guardar(self.contador, 'MSISDN', msisdn, destino=self.excel_path)
+            self._guardar_id_solicitud()
             mensaje = str(round(time.time() - self.start_time, 2))
             if rechazados:
                 mensaje += f' | QR enviado a {correo} (Poliedro rechazó antes: {", ".join(dict.fromkeys(rechazados))})'
@@ -769,6 +776,9 @@ class Portas:
             if aviso:
                 raise esim_poliedro.AvisoPoliedro(aviso)
             try:
+                if not getattr(self, 'id_solicitud', None):
+                    # El ID de solicitud está en el recuadro de portabilidad: se lee antes de darle Aceptar
+                    self.id_solicitud = esim_poliedro.leer_id_solicitud(browser)
                 esim_poliedro.aceptar_recordatorio_porta(browser)
                 msisdn = esim_poliedro.leer_msisdn(browser)
                 if msisdn:
@@ -777,6 +787,21 @@ class Portas:
                 pass
             time.sleep(2)
         return None
+
+    def _guardar_id_solicitud(self):
+        """Guarda el ID de solicitud de la porta en la columna ID SOLICITUD (se crea sola).
+
+        Nunca hace fallar la fila: la porta ya está hecha y el MSISDN guardado.
+        """
+        try:
+            if not getattr(self, 'id_solicitud', None):
+                self.id_solicitud = esim_poliedro.leer_id_solicitud(self.portas.browser)
+            if self.id_solicitud:
+                self.excel.guardar(self.contador, COLUMNA_ID_SOLICITUD, self.id_solicitud, destino=self.excel_path)
+            else:
+                self.ventana_informacion.write(f'⚠️ {self.min}: no se encontró el ID de solicitud en la pantalla')
+        except Exception as e:
+            self.ventana_informacion.write(f'⚠️ {self.min}: no se pudo guardar el ID de solicitud ({e})')
 
     def _dejar_pendiente(self, mensaje):
         """Guarda el mensaje sin marcar MSISDN, para que la fila se reintente en otra corrida."""

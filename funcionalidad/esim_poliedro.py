@@ -173,6 +173,33 @@ def aceptar_recordatorio_porta(browser):
     return False
 
 
+def leer_id_solicitud(browser):
+    """ID de solicitud de la porta, o None.
+
+    Sale en el recuadro "Solicitud de portabilidad realizada satisfactoriamente" (campo
+    "ID de solicitud") y, en la pantalla final, en el script como isPortRequest = "...".
+    """
+    try:
+        for fieldset in browser.find_elements_by_tag_name('fieldset'):
+            try:
+                titulo = fieldset.find_element_by_tag_name('b').get_attribute('textContent') or ''
+            except Exception:
+                continue
+            if normalizar(titulo) == 'id de solicitud':
+                numero = re.sub(r'\D', '', (fieldset.get_attribute('textContent') or '').replace(titulo, ''))
+                if numero:
+                    return numero
+    except Exception:
+        pass
+    try:
+        encontrado = re.search(r'isPortRequest\s*=\s*"(\d+)"', browser.page_source or '')
+        if encontrado:
+            return encontrado.group(1)
+    except Exception:
+        pass
+    return None
+
+
 def leer_msisdn(browser):
     """MSISDN del resultado de la activación ("...el MSISDN asignado es <strong>3217464335</strong>"), o None."""
     for parrafo in browser.find_elements_by_css_selector('p.messageFormItem'):
