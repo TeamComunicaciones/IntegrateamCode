@@ -18,6 +18,37 @@ import shutil
 from selenium.webdriver.common.keys import Keys
 from selenium.webdriver.support.ui import Select
 from config.urls import traffic_url, poliedro_url
+from funcionalidad import esim_poliedro
+from openpyxl import load_workbook
+from copy import copy
+
+
+# Modo eSIM: columna del correo al que se envía el QR (si está vacía se usa CORREO)
+COLUMNA_CORREO_QR = 'CORREO QR'
+# CaptureData: datos del cliente
+XPATH_TIPO_DOC = '/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[2]/div[1]/div[2]/div[1]/div/span/span[1]/span/span[1]'
+XPATH_CC_CLIENTE = '/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[2]/div[1]/div[2]/div[2]/div/input'
+XPATH_APELLIDO = '/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[2]/div[1]/div[2]/div[3]/div/input'
+# Activation: botón Activar (mismo que usa el flujo normal)
+XPATH_BOTON_ACTIVAR = '/html/body/div/div[2]/section/div/div[2]/div[2]/main/div/strong/strong/div/input[2]'
+TIMEOUT_MSISDN_ESIM = 180
+
+# Elemento que confirma que Poliedro avanzó a cada página del flujo
+XPATH_PAGINA_CAPTURA = '//*[@id="DetailProduct_Iccid"]'
+XPATH_PAGINA_DEMOGRAPHIC = '//*[@id="PersonalInfo_Name"]'
+XPATH_PAGINA_PRODUCTSERVICE = '/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div/div[1]/div/div[2]/div/div[1]/div[2]/div/span/span[1]/span/span[1]'
+TIMEOUT_PASO = 30
+# Donde Poliedro muestra avisos de error en las páginas de Traffic
+SELECTORES_AVISOS = ('.errorFormItem', '.field-validation-error', '.validation-summary-errors li',
+                     '#msjerrormail', '.mensajeModal .estiloTexto')
+
+
+class ErrorPaso(Exception):
+    """Poliedro no dejó avanzar en un paso antes de Activar: la porta no se envió."""
+    def __init__(self, paso, detalle):
+        super().__init__(f'{paso}: {detalle}')
+        self.paso = paso
+        self.detalle = detalle
 
 
 class SessionExpiredError(Exception):
@@ -61,6 +92,10 @@ class Portas:
         # self.checkbox_validacionImgs =  checkbox.Checkbox().create_checkbox(self.submenu.submenu, 'Configurar Imagenes.', self.on_checkbox_change_configuracion, self.validacionImgs)
         self.checkbox_festivo = checkbox.Checkbox().create_checkbox(self.submenu.submenu, 'Lunes Festivo.', self.on_checkbox_change, self.checkbox_var)
         self.checkbox_tropas =  checkbox.Checkbox().create_checkbox(self.submenu.submenu, 'Tropas.', self.on_checkbox_change_tropas, self.tropas)
+        # Modo eSIM: se toma al pulsar START (self.es_esim)
+        self.esim = tk.BooleanVar()
+        self.es_esim = False
+        self.checkbox_esim = checkbox.Checkbox().create_checkbox(self.submenu.submenu, 'eSIM.', self.on_checkbox_change_esim, self.esim)
         self.repeticiones = '1'
         self.repeticionesEdit = tk.StringVar()
         self.repeticionesEdit.set(self.repeticiones)
@@ -114,7 +149,13 @@ class Portas:
         else:
             self.ventana_informacion.write('Cambiando modalidad a Estandar')
         self.poliedro.manejoTropas(self.tropas.get())
-    
+
+    def on_checkbox_change_esim(self):
+        if self.esim.get():
+            self.ventana_informacion.write(f'Modo eSIM activado: SERIAL puede ir vacío, el QR se envía a {COLUMNA_CORREO_QR} (o CORREO)')
+        else:
+            self.ventana_informacion.write('Modo eSIM desactivado')
+
     def cambioCiclos(self):
         self.repeticiones = self.repeticionesEdit.get()
         self.ventana_informacion.write(f'Numero de repeticiones configurado en {self.repeticiones}')
@@ -163,6 +204,10 @@ class Portas:
         if perfil is None:
             return
         self.perfil = perfil
+        self.es_esim = self.esim.get()
+        if self.es_esim:
+            self.ventana_informacion.write('Modo eSIM')
+            self._agregar_columna_correo_qr()
         hilo_portas = threading.Thread(target=self.ejecuccion)
         hilo_portas.start()
     
@@ -191,7 +236,9 @@ class Portas:
             if not self.wait_for_loading():
                 raise Exception("Timeout esperando que la página cargue")
             self.excel.leer_excel(self.excel_path, 'CC CLIENTE', dtype={'SERIAL': str, 'SERIAL2': str})
-            self.excel.quitarFormatoCientifico('SERIAL')
+            if not self.es_esim:
+                # En eSIM SERIAL viene vacío: esto lo convertiría en el texto "nan"
+                self.excel.quitarFormatoCientifico('SERIAL')
 
             for i in range(int(self.repeticiones)):
                 self.ciclo = True
@@ -226,21 +273,19 @@ class Portas:
                         continue
                     else:
                         self.start_time = time.time()
+                        self.paso = 'CaptureData'
+                        self.activar_pulsado = False
                         # Si la sesión expira a mitad del flujo, re-login y reintenta sin marcar error.
                         self._run_with_relogin(
                             self.rellenoPrimerFormulario,
                             max_retries=2,
                             context=f"registro {self.contador+1}",
                         )
-                    # self.copiarMin(i)
-                    # elapsed_time = time.time() - start_time
-                    # self.excel.guardar(i,'MENSAJE',str(round(elapsed_time,2)), destino=self.excel_path)
-                    # self.reinicio()
-                except:
-                    self.ventana_informacion.write(f'Siguiente por error en portabilidad de {self.min}')
-                    self.excel.guardar(self.contador, 'MENSAJE', 'error', destino=self.excel_path)
-                    self.reinicio()
-                    self.contador += 1
+                except PermissionError:
+                    # Excel abierto: seguir solo gastaría eSIMs sin poder guardar el resultado
+                    raise
+                except Exception as e:
+                    self._registrar_fallo(e)
                 
                 # PAUSA ALEATORIA ENTRE TRANSACCIONES PARA EVITAR DETECCIÓN DE BOT
                 base = self.valor
@@ -256,7 +301,9 @@ class Portas:
         self.nombre = str(self.excel.excel['NOMBRE CLIENTE'][i])
         self.idVendedor = str(self.excel.excel['CEDULA VENDEDOR'][i])
         self.min = str(self.excel.excel['NUMERO MOVIL'][i])
-        self.iccid = excel.limpiar_decimal(self.excel.excel['SERIAL'][i])[-12:]
+        # En eSIM el Iccid lo genera Poliedro al marcar la casilla
+        self.iccid = '' if self.es_esim else excel.limpiar_decimal(self.excel.excel['SERIAL'][i])[-12:]
+        self.correo_qr = self._celda(COLUMNA_CORREO_QR, i)
         self.iccid2 = excel.limpiar_decimal(self.excel.excel['SERIAL2'][i])[-12:]
         self.nip = str(self.excel.excel['NIP'][i])
         tamañoNip = len(self.nip)
@@ -270,14 +317,25 @@ class Portas:
         self.msisdn = str(self.excel.excel['MSISDN'][i])
 
     def rellenoPrimerFormulario(self):
+        if getattr(self, 'activar_pulsado', False):
+            # _run_with_relogin reintenta la fila si la sesión expiró: después de Activar no se repite
+            raise Exception('La sesión expiró después de dar Activar')
         self.pagina = 1
+        self.paso = 'CaptureData'
         if not self.wait_for_loading():
             raise Exception("Timeout esperando carga inicial en captura_datos")
         if len(self.idCliente) == 9:
             self.captarError('','No se admite cedula de 9 digitos')
         else:
-            self.portas.eraseLetter('//*[@id="DetailProduct_Iccid"]', 20)
-            self.portas.insert('//*[@id="DetailProduct_Iccid"]', self.iccid, enter=True)
+            if self.es_esim:
+                # Orden de la página en eSIM: datos del cliente, casilla eSIM, vendedor, móvil, NIP y fecha
+                self.poliedro.tipoDoc(self.tipo, XPATH_TIPO_DOC)
+                self.poliedro.rellenoFormulario(2, [[XPATH_CC_CLIENTE, self.idCliente], [XPATH_APELLIDO, self.apellido]])
+                if not self.generar_iccid_esim():
+                    return
+            else:
+                self.portas.eraseLetter('//*[@id="DetailProduct_Iccid"]', 20)
+                self.portas.insert('//*[@id="DetailProduct_Iccid"]', self.iccid, enter=True)
             if str(self.iccid2) != 'nan':
                 try:
                     self.portas.insert('//*[@id="DetailProduct_MinBroughtPortability"]', self.iccid2)
@@ -292,16 +350,17 @@ class Portas:
                 self.captarError('','Se necesita Min preactivado')
                 # raise('Se necesita Min preactivado')
             else:
-                self.poliedro.tipoDoc(self.tipo, '/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[2]/div[1]/div[2]/div[1]/div/span/span[1]/span/span[1]')
                 primerFormulario = [
-                    ['/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[2]/div[1]/div[2]/div[2]/div/input', self.idCliente],
-                    ['/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[2]/div[1]/div[2]/div[3]/div/input', self.apellido],
                     ['//*[@id="DetailProduct_SellerId"]', self.idVendedor],
                     ['/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[2]/div[3]/div/div[1]/div[2]/input', self.min],
                     ['/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[2]/div[3]/div/div[1]/div[3]/div/input', self.nip],
                 ]
+                if not self.es_esim:
+                    # En eSIM los datos del cliente ya se llenaron antes de la casilla
+                    self.poliedro.tipoDoc(self.tipo, XPATH_TIPO_DOC)
+                    primerFormulario = [[XPATH_CC_CLIENTE, self.idCliente], [XPATH_APELLIDO, self.apellido]] + primerFormulario
                 print('listos formularios')
-                self.poliedro.rellenoFormulario(5, primerFormulario)
+                self.poliedro.rellenoFormulario(len(primerFormulario), primerFormulario)
                 fecha = self.portas.value('/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[2]/div[3]/div/div[1]/div[4]/div/input')
                 fecha = datetime.strptime(fecha, '%d/%m/%Y')
                 if 5 <= fecha.weekday() <= 7:
@@ -379,49 +438,47 @@ class Portas:
     
     def validado(self):
             
+            self.paso = 'Validation'
             self.portas.selectPage(traffic_url("/Validation"))
             if not self.wait_for_loading():
-                raise Exception("Timeout esperando carga inicial en captura_datos")
+                raise Exception("Timeout esperando carga de Validation")
             try:
                 self.portas.click('btnNext', 'id')
-                if not self.wait_for_loading():
-                    raise Exception("Timeout esperando carga inicial en captura_datos")
-            except:
+            except Exception:
+                # Sin botón Siguiente: Poliedro muestra el motivo (p. ej. 'Porta ya registrada')
                 try:
-                    message = self.portas.read('/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div/div[4]/div[2]/div[1]/div/div/div')
-                    if message == 'Porta ya registrada':
-                        self.excel.guardar(self.contador, 'Mensaje', message, destino=self.excel_path)
-                        self.portas.selectPage(traffic_url("/"))
-                        if not self.wait_for_loading():
-                            raise Exception("Timeout esperando carga inicial en captura_datos")
-                        self.poliedro.seleccionAcceso('290', start=False)
-                        if not self.wait_for_loading():
-                            raise Exception("Timeout esperando carga inicial en captura_datos")
-                        self.ventana_informacion.write(f"{self.idCliente} Porta ya registrada'")
-                except:
-                    self.portas.selectPage(traffic_url("/"))
-                    if not self.wait_for_loading():
-                        raise Exception("Timeout esperando carga inicial en captura_datos")
-                    self.poliedro.seleccionAcceso('290', start=False)
-                    if not self.wait_for_loading():
-                        raise Exception("Timeout esperando carga inicial en captura_datos")
-                    self.ventana_informacion.write(f"{self.idCliente} error no identificado")
-                raise('error controlado kit registrado')
+                    mensaje = self.portas.read('/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div/div[4]/div[2]/div[1]/div/div/div')
+                except Exception:
+                    mensaje = ''
+                raise ErrorPaso('Validation', mensaje or self._avisos_en_pagina() or 'no se pudo dar Siguiente')
+            if not self.wait_for_loading():
+                raise Exception("Timeout esperando carga después de Validation")
+            self._esperar_pagina(XPATH_PAGINA_DEMOGRAPHIC)
 
+            self.paso = 'Demographic'
             if self.modo_captura_datos.get():
                 self.validado_api()
             else:
                 self.validado_web()
-                
+            self._esperar_pagina(XPATH_PAGINA_PRODUCTSERVICE)
+
+            self.paso = 'ProductService'
             self.pagina = 4
-            self.poliedro.tipoDoc('al', '/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div/div[1]/div/div[2]/div/div[1]/div[2]/div/span/span[1]/span/span[1]')
+            self.poliedro.tipoDoc('al', XPATH_PAGINA_PRODUCTSERVICE)
             self.poliedro.tipoDoc('w', '/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div/div[1]/div/div[2]/div/div[1]/div[3]/div/span/span[1]/span/span[1]')
             self.portas.click('/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div/div[3]/input[2]')
             if not self.wait_for_loading():
-                raise Exception("Timeout esperando carga inicial en captura_datos")
-            self.portas.waitExist('/html/body/div/div[2]/section/div/div[2]/div[2]/main/div/strong/strong/div/input[2]')
+                raise Exception("Timeout esperando carga después de ProductService")
+            self._esperar_pagina(XPATH_BOTON_ACTIVAR)
+
+            self.paso = 'Activation'
             self.pagina = 5
-            self.portas.click('/html/body/div/div[2]/section/div/div[2]/div[2]/main/div/strong/strong/div/input[2]')
+            if self.es_esim:
+                self.activar_esim_porta()
+                return
+            # Desde aquí la porta pudo enviarse: un fallo ya no deja la fila para reintentar
+            self.activar_pulsado = True
+            self.portas.click(XPATH_BOTON_ACTIVAR)
             if not self.wait_for_loading():
                 raise Exception("Timeout esperando carga inicial en captura_datos")
             optionsFinal = [
@@ -545,8 +602,7 @@ class Portas:
         demographic_response = session.post(demographic_url, data=demographic_data, headers = headers)
 
         if demographic_response.status_code != 200:
-            self.excel.guardar(self.contador, 'Mensaje', "Error en la URL de Demographic/Index1",destino=self.excel_path)
-            raise Exception("Error en la URL de Demographic/Index1")
+            raise ErrorPaso('Demographic', f'Error en la URL de Demographic/Index1 (HTTP {demographic_response.status_code})')
         
         self.portas.selectPage(traffic_url("/ProductService"))
         if not self.wait_for_loading():
@@ -592,7 +648,8 @@ class Portas:
         except: pass
     
     def errorGeneral(self):
-        raise('error general')
+        aviso = esim_poliedro.leer_alerta(self.portas.browser) or self._avisos_en_pagina()
+        raise ErrorPaso(getattr(self, 'paso', ''), aviso or 'no avanzó (sin aviso de Poliedro)')
     
     def terminarPorta(self):
         self.pagina = 6
@@ -608,12 +665,179 @@ class Portas:
         self.excel.guardar(self.contador,'MSISDN',self.msisdn, destino=self.excel_path)
         elapsed_time = time.time() - self.start_time
         self.excel.guardar(self.contador,'MENSAJE',str(round(elapsed_time,2)), destino=self.excel_path)
-        self.reinicio()
+        self._volver_a_captura()
         self.contador += 1
 
     def errorTamañoDireccion(self):
         self.captarError('/html/body/div/div[2]/section/div/div[2]/div[2]/main/div/div/div/strong/strong/div/div/div/p/text()[2]')
     
+    # ---------------------------------------------------------------------
+    # Modo eSIM
+    # ---------------------------------------------------------------------
+
+    def generar_iccid_esim(self):
+        """Marca la casilla eSIM y guarda en SERIAL el Iccid que genera Poliedro.
+
+        Devuelve False si no se pudo; la fila queda sin MSISDN para reintentarla en otra corrida.
+        """
+        browser = self.portas.browser
+        try:
+            esim_poliedro.marcar_check_esim(browser)
+        except Exception as e:
+            self._dejar_pendiente(str(e))
+            return False
+        if not self.wait_for_loading():
+            raise Exception("Timeout esperando carga después de marcar eSIM")
+        self.iccid = esim_poliedro.esperar_iccid(browser, timeout=30)
+        if not self.iccid:
+            self._dejar_pendiente('Poliedro no generó el ICCID de la eSIM')
+            return False
+        self.ventana_informacion.write(f'ICCID eSIM generado: {self.iccid}')
+        try:
+            self.excel.guardar(self.contador, 'SERIAL', self.iccid, destino=self.excel_path)
+        except PermissionError:
+            # Portar sin poder guardar el MSISDN dejaría la fila para repetirse
+            self.ventana_informacion.write('❌ No se puede guardar en el Excel porque está abierto. Ciérrelo y pulse START de nuevo.')
+            raise
+        return True
+
+    def activar_esim_porta(self):
+        """Activar → correo del QR → recuadro de portabilidad → MSISDN.
+
+        Si Poliedro responde "Buzón no válido" se reintenta: primero con el mismo
+        correo (el rechazo a veces es pasajero) y luego con el siguiente: CORREO QR, CORREO.
+        """
+        browser = self.portas.browser
+        correos = []
+        for correo in (self.correo_qr, self.correo):
+            correo = esim_poliedro.primero(correo)
+            if correo and esim_poliedro.normalizar(correo) not in [esim_poliedro.normalizar(c) for c in correos]:
+                correos.append(correo)
+        if not correos:
+            self.captarError('', f'No hay correo para enviar el QR ({COLUMNA_CORREO_QR} / CORREO)')
+            return
+
+        rechazados = []
+        for correo in [correos[0]] + correos:
+            try:
+                if not esim_poliedro.banner_qr_visible(browser):
+                    # Desde aquí la porta pudo enviarse: un fallo no previsto ya no deja la fila para reintentar
+                    self.activar_pulsado = True
+                    self.portas.click(XPATH_BOTON_ACTIVAR)
+                esim_poliedro.confirmar_correo_qr(browser, correo, self.ventana_informacion.write)
+                msisdn = self._esperar_msisdn_esim()
+            except esim_poliedro.AvisoPoliedro as e:
+                if 'buzon' not in esim_poliedro.normalizar(e.aviso):
+                    self.captarError('', f'Aviso de Poliedro al activar: {e.aviso}')
+                    return
+                rechazados.append(correo)
+                self.ventana_informacion.write(f'⚠️ Poliedro respondió "{e.aviso}" para {correo}. Reintentando...')
+                time.sleep(2)
+                continue
+
+            if not msisdn:
+                # El QR ya se aceptó: la porta pudo quedar hecha. Se marca error para no repetirla sin revisar.
+                self._guardar_html('porta_esim_sin_msisdn')
+                self.captarError('', f'No salió el MSISDN después de {TIMEOUT_MSISDN_ESIM} s; revise en Poliedro antes de reintentar')
+                return
+
+            self.pagina = 6
+            self.msisdn = msisdn
+            self.excel.guardar(self.contador, 'MSISDN', msisdn, destino=self.excel_path)
+            mensaje = str(round(time.time() - self.start_time, 2))
+            if rechazados:
+                mensaje += f' | QR enviado a {correo} (Poliedro rechazó antes: {", ".join(dict.fromkeys(rechazados))})'
+            self.excel.guardar(self.contador, 'MENSAJE', mensaje, destino=self.excel_path)
+            self.ventana_informacion.write(f'{self.min} portado con eSIM, MSISDN {msisdn}')
+            self._volver_a_captura()
+            self.contador += 1
+            return
+
+        # Sin MSISDN='error': el rechazo puede ser pasajero y la fila se reintenta en otra corrida
+        self._dejar_pendiente(f'Poliedro rechazó el buzón de todos los correos del QR: {", ".join(correos)}')
+
+    def _esperar_msisdn_esim(self):
+        """Acepta el recuadro de portabilidad y devuelve el MSISDN, o None si no sale a tiempo.
+
+        No sale de la página (salir a mitad de la activación la interrumpe).
+        Lanza AvisoPoliedro si Poliedro muestra un alert.
+        """
+        browser = self.portas.browser
+        fin = time.time() + TIMEOUT_MSISDN_ESIM
+        while time.time() < fin:
+            aviso = esim_poliedro.leer_alerta(browser)
+            if aviso:
+                raise esim_poliedro.AvisoPoliedro(aviso)
+            try:
+                esim_poliedro.aceptar_recordatorio_porta(browser)
+                msisdn = esim_poliedro.leer_msisdn(browser)
+                if msisdn:
+                    return msisdn
+            except Exception:
+                pass
+            time.sleep(2)
+        return None
+
+    def _dejar_pendiente(self, mensaje):
+        """Guarda el mensaje sin marcar MSISDN, para que la fila se reintente en otra corrida."""
+        self.ventana_informacion.write(f'{self.min} {mensaje}')
+        self.excel.guardar(self.contador, 'MENSAJE', mensaje, destino=self.excel_path)
+        self._volver_a_captura()
+        self.contador += 1
+
+    def _celda(self, columna, i):
+        """Valor de la fila, o '' si la columna no existe (plantilla vieja) o está vacía."""
+        if columna not in self.excel.excel.columns:
+            return ''
+        return esim_poliedro.primero(self.excel.excel[columna][i])
+
+    def _agregar_columna_correo_qr(self):
+        """Agrega la columna CORREO QR después de CORREO si el Excel del operario no la tiene."""
+        if self._excel_abierto():
+            self.ventana_informacion.write(f'⚠️ Cierre el Excel de portas para agregar la columna {COLUMNA_CORREO_QR}.')
+            return
+        try:
+            libro = load_workbook(self.excel_path)
+            hoja = libro.worksheets[0]
+            encabezados = [str(c.value).strip() if c.value is not None else '' for c in hoja[1]]
+            if COLUMNA_CORREO_QR in encabezados:
+                return
+            if 'CORREO' in encabezados:
+                posicion = encabezados.index('CORREO') + 2
+                estilo = copy(hoja.cell(row=1, column=posicion - 1)._style)
+            else:
+                posicion = len(encabezados) + 1
+                estilo = None
+            hoja.insert_cols(posicion)
+            celda = hoja.cell(row=1, column=posicion, value=COLUMNA_CORREO_QR)
+            if estilo is not None:
+                celda._style = estilo
+            libro.save(self.excel_path)
+            self.ventana_informacion.write(f'Plantilla actualizada, columna nueva: {COLUMNA_CORREO_QR}')
+        except Exception as e:
+            self.ventana_informacion.write(f'⚠️ No se pudo agregar la columna {COLUMNA_CORREO_QR}: {e}')
+
+    def _excel_abierto(self):
+        """True si Excel tiene el archivo abierto (Windows lo bloquea para escritura)."""
+        try:
+            with open(self.excel_path, 'r+b'):
+                return False
+        except PermissionError:
+            return True
+        except Exception:
+            return False
+
+    def _guardar_html(self, nombre):
+        """Guarda el HTML actual junto a la plantilla, para ajustar selectores si algo falla."""
+        try:
+            ruta = os.path.join(os.path.dirname(self.excel_path),
+                                f'html_{nombre}_{datetime.now():%Y%m%d_%H%M%S}.html')
+            with open(ruta, 'w', encoding='utf-8') as archivo:
+                archivo.write(self.portas.browser.page_source or '')
+            self.ventana_informacion.write(f'HTML guardado en {ruta}')
+        except Exception:
+            pass
+
     def captarError(self, path, mensaje=None):
         if mensaje == None:
             validado = self.portas.read(path)
@@ -622,93 +846,147 @@ class Portas:
         self.ventana_informacion.write(f'{self.min} {validado}')
         self.excel.guardar(self.contador, 'MENSAJE', validado, destino=self.excel_path)
         self.excel.guardar(self.contador,'MSISDN','error', destino=self.excel_path)
-        self.reinicio()
+        self._volver_a_captura()
         self.contador += 1
     
-    def reinicio(self):
+    # ---------------------------------------------------------------------
+    # Salida de cada fila y fallos
+    # ---------------------------------------------------------------------
+
+    def _registrar_fallo(self, e):
+        """Fallo de una fila: guarda el paso y el motivo real y vuelve a CaptureData.
+
+        Antes de Activar la porta no se envió: la fila queda sin MSISDN para repetirla.
+        Después de Activar pudo enviarse: MSISDN = error para revisarla en Poliedro.
+        """
+        paso = getattr(self, 'paso', '') or 'sin paso'
+        if isinstance(e, ErrorPaso):
+            detalle = str(e)
+            sin_aviso = 'sin aviso' in e.detalle
+        else:
+            texto = (str(e) or type(e).__name__).strip().splitlines()[0][:200]
+            detalle = f'{paso}: {type(e).__name__}: {texto}'
+            sin_aviso = True
+        if sin_aviso:
+            self._guardar_html(f'error_{paso}')
+        if getattr(self, 'activar_pulsado', False):
+            detalle += ' | Se dio clic en Activar: revise en Poliedro antes de reintentar'
+            self.excel.guardar(self.contador, 'MSISDN', 'error', destino=self.excel_path)
+        self.excel.guardar(self.contador, 'MENSAJE', detalle, destino=self.excel_path)
+        self.ventana_informacion.write(f'⚠️ {self.min} {detalle}')
+        self._volver_a_captura()
+        self.contador += 1
+
+    def _volver_a_captura(self):
+        """Deja el navegador en CaptureData con el acceso 290, listo para la siguiente fila.
+
+        Va directo por URL (como PRE-SIM). Solo si eso falla usa el reinicio por el menú.
+        """
         try:
-            if self.pagina == 6:
-                self.portas.click('/html/body/div/div[2]/section/div/div[2]/div[2]/main/div/strong/strong/div/input[1]')
-                time.sleep(2)
-                if not self.wait_for_loading():
-                    raise Exception("Timeout esperando carga inicial en captura_datos")
-                self.portas.click('/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div[1]/div[1]/div[1]/div/div/ul/li[1]/span/input')
-                if not self.wait_for_loading():
-                    raise Exception("Timeout esperando carga inicial en captura_datos")
-            if self.pagina == 5:
-                self.portas.click('/html/body/div/div[2]/section/div/div[2]/div[2]/main/div/strong/strong/div/input[1]')
-                time.sleep(2)
-                self.portas.click('/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div/div[3]/input[1]')
-                time.sleep(2)
-                self.portas.click('/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div/div[4]/input[1]')
-                time.sleep(2)
-                if not self.wait_for_loading():
-                    raise Exception("Timeout esperando carga inicial en captura_datos")
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[12]')
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[13]/a')
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[13]/a')
-                self.poliedro.seleccionAcceso('290')
-                if not self.wait_for_loading():
-                    raise Exception("Timeout esperando carga inicial en captura_datos")
-            if self.pagina == 4:
-                self.portas.click('/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div/div[3]/input[1]')
-                time.sleep(2)
-                self.portas.click('/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div/div[4]/input[1]')
-                time.sleep(2)
-                if not self.wait_for_loading():
-                    raise Exception("Timeout esperando carga inicial en captura_datos")
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[12]')
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[13]/a')
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[13]/a')
-                self.poliedro.seleccionAcceso('290')
-                if not self.wait_for_loading():
-                    raise Exception("Timeout esperando carga inicial en captura_datos")
-            if self.pagina == 3:
-                self.portas.click('/html/body/div/div[2]/section/div/div[2]/div[2]/main/form/div/div[4]/input[1]')
-                time.sleep(2)
-                if not self.wait_for_loading():
-                    raise Exception("Timeout esperando carga inicial en captura_datos")
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[12]')
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[13]/a')
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[13]/a')
-                self.poliedro.seleccionAcceso('290')
-                if not self.wait_for_loading():
-                    raise Exception("Timeout esperando carga inicial en captura_datos")
-            if self.pagina == 2:
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[12]')
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[13]/a')
-                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[13]/a')
-                self.poliedro.seleccionAcceso('290')
-                if not self.wait_for_loading():
-                    raise Exception("Timeout esperando carga inicial en captura_datos")
+            esim_poliedro.leer_alerta(self.portas.browser)
+            self.portas.selectPage(traffic_url("/CaptureData"))
+            if not self.wait_for_loading():
+                raise Exception('Timeout cargando CaptureData')
+            self.poliedro.seleccionAcceso('290', start=False)
+            if not self.wait_for_loading():
+                raise Exception('Timeout cargando el acceso 290')
+            fin = time.time() + 20
+            while not self.portas.browser.find_elements_by_xpath(XPATH_PAGINA_CAPTURA):
+                if time.time() > fin:
+                    raise Exception('No cargó el formulario del acceso 290')
+                time.sleep(1)
+            return
+        except PermissionError:
+            raise
+        except Exception as e:
+            texto = (str(e) or type(e).__name__).strip().splitlines()[0][:150]
+            self.ventana_informacion.write(f'⚠️ No se pudo volver directo a CaptureData ({texto}); se entra de nuevo por el menú')
+        self.reinicio()
+
+    def _esperar_pagina(self, xpath_siguiente, timeout=TIMEOUT_PASO):
+        """Confirma que Poliedro pasó a la página siguiente después de dar Siguiente.
+
+        Lanza ErrorPaso (con el aviso de Poliedro) si no avanzó, si salió del flujo
+        (menú de Poliedro o 404), y SessionExpiredError si cayó al login.
+        """
+        browser = self.portas.browser
+        inicio = time.time()
+        while True:
+            aviso = esim_poliedro.leer_alerta(browser)
+            if aviso:
+                raise ErrorPaso(self.paso, aviso)
+            try:
+                if browser.find_elements_by_xpath(xpath_siguiente):
+                    return
+            except Exception:
+                pass
+            if self._looks_like_login_page():
+                raise SessionExpiredError(f'Sesión expirada en {self.paso}')
+            url = (browser.current_url or '').lower()
+            if 'pol_menu' in url or self._es_404():
+                raise ErrorPaso(self.paso, f'Poliedro salió del flujo ({browser.current_url})')
+            espera = time.time() - inicio
+            if espera >= 5:
+                avisos = self._avisos_en_pagina()
+                if avisos:
+                    raise ErrorPaso(self.paso, avisos)
+            if espera >= timeout:
+                raise ErrorPaso(self.paso, f'no avanzó en {timeout} s (sin aviso de Poliedro)')
+            time.sleep(1)
+
+    def _avisos_en_pagina(self):
+        """Textos de error visibles en la página (sin repetir), o ''."""
+        textos = []
+        try:
+            for selector in SELECTORES_AVISOS:
+                for elemento in self.portas.browser.find_elements_by_css_selector(selector):
+                    try:
+                        texto = ' '.join((elemento.text or '').split())
+                    except Exception:
+                        continue
+                    if texto and texto not in textos and elemento.is_displayed():
+                        textos.append(texto)
+        except Exception:
+            pass
+        return '; '.join(textos)[:300]
+
+    def _es_404(self):
+        try:
+            titulo = (self.portas.browser.title or '').lower()
+            cuerpo = (self.portas.browser.find_element_by_tag_name('body').text or '')[:500].lower()
+        except Exception:
+            return False
+        return '404' in titulo or ('404' in cuerpo and ('not found' in cuerpo or 'no se encontr' in cuerpo or 'no encontrad' in cuerpo))
+
+    def reinicio(self):
+        """Último recurso para volver al acceso 290: por el menú y, si hace falta, con login de nuevo."""
+        try:
+            self.poliedro.reinicio()
         except:
             try:
-                self.poliedro.reinicio()
+                texto_pantalla = self.portas.read('titlesHeaderMainContent', 'id')
+                if 'Si va a dejar de utilizar el Módulo' not in texto_pantalla:
+                    raise Exception('Error al reiniciar, no se pudo leer el texto de la pantalla')
             except:
+                self.poliedro_login_service = None
+                if not self.login():
+                    self.ventana_informacion.write('❌ Error en login, verifique sus credenciales')
+                    self.on_of(True)
+                    raise Exception("Error crítico: Fallo en login de Poliedro")
+
+                time.sleep(2)
                 try:
-                    texto_pantalla = self.portas.read('titlesHeaderMainContent', 'id')
-                    if 'Si va a dejar de utilizar el Módulo' not in texto_pantalla:
-                        raise Exception('Error al reiniciar, no se pudo leer el texto de la pantalla')
-                except:
-                    self.poliedro_login_service = None
-                    if not self.login():
-                        self.ventana_informacion.write('❌ Error en login, verifique sus credenciales')
-                        self.on_of(True)
-                        raise Exception("Error crítico: Fallo en login de Poliedro")
-                    
-                    time.sleep(2)
                     try:
-                        try:
-                            if not self.tropas.get():
-                                self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[last()]/a')
-                        except:
-                            pass
-                        time.sleep(1)
-                        self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[13]/a')
-                        time.sleep(1)
-                        self.poliedro.seleccionAcceso('290')
-                    except Exception as e:
-                        return
+                        if not self.tropas.get():
+                            self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[last()]/a')
+                    except:
+                        pass
+                    time.sleep(1)
+                    self.portas.click('/html/body/div/div[2]/section/div/div[1]/aside/nav/div[2]/ul/li[13]/a')
+                    time.sleep(1)
+                    self.poliedro.seleccionAcceso('290')
+                except Exception as e:
+                    return
 
     def login(self):
         """Inicia sesión en Poliedro con el perfil tomado al pulsar START (ver modal_credenciales)."""
