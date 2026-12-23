@@ -15,9 +15,10 @@ class Inventario_postpago:
     def __init__(self,master, on_of):
         self.on_of = on_of
         self.titulo = label.Label().create_label(master, 'INVENTARIO POSTPAGO', 0.2, 0.0, 0.5,0.2, letterSize= 25)
-        self.link= 'https://190.144.217.66/Front_PortalComercial/controlseguridad/login-dos.asp'
-        self.link2='https://190.144.217.66/Front_PortalComercial/Portal/consultas/con_factura.asp'
-        self.link3='https://190.144.217.66/Front_PortalComercial/Portal/consultas/con_seriales_factura.asp'
+        # Claro cambió la entrada del Portal Comercial de la IP (190.144.217.66) al dominio
+        self.link= 'https://portalcomercial.claro.com.co/Front_PortalComercial/controlseguridad/login-dos.asp'
+        self.link2='https://portalcomercial.claro.com.co/Front_PortalComercial/Portal/consultas/con_factura.asp'
+        self.link3='https://portalcomercial.claro.com.co/Front_PortalComercial/Portal/consultas/con_seriales_factura.asp'
         self.menu = sm.Sub_menu(master,2, boton1=['START', self.ejecuccionHilo], boton2=['Sucursales', self.abrir_excel2])
         self.compras = ''
         self.entry_user = tk.StringVar()
@@ -72,8 +73,14 @@ class Inventario_postpago:
         self.compras = Abrir_pagina1(0)
         self.compras.openEdge(headless=False)
         self.compras.selectPage(self.link)
-        self.compras.click('details-button','id')
-        self.compras.click('proceed-link','id')
+        time.sleep(3)
+        # Advertencia de "conexión no privada" (salía al entrar por IP): solo si aparece
+        if self.compras.browser.find_elements_by_id('details-button'):
+            try:
+                self.compras.click('details-button','id')
+                self.compras.click('proceed-link','id')
+            except Exception:
+                pass
         self.compras.insert('/html/body/section/form/input[1]', self.entry_user.get())
         self.compras.insert('password', self.entry_password.get(), 'id')
         # self.compras.insert('/html/body/section/form/input[1]', '39421730')
